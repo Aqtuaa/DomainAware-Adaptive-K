@@ -51,3 +51,4 @@ Use a different new run name for every independent experiment. For genuine exper
 The existing `runs/exp1` is from **before** these revisions, using `gemini-3-flash` in its manifest while the current `config.json` uses `gemini-2.5-flash`. Old `runs/exp1` files **must not** be used to validate a changed configuration. `runs/mock` is synthetic, not a paper result. Do not mistake missing validation/test for a passed evaluation.
 
 The research should report WorkBench commit/version, embedding model revision, agent model and exact settings, tool text representation, domain fallback semantics, grouping/split, token accounting, API errors and retries, task success and confidence intervals. Any improvement claim needs an appropriate experimental comparator, not only offline coverage or token definition counts.
+"# DomainAware-Adaptive-K" 
