@@ -52,3 +52,4 @@ The existing `runs/exp1` is from **before** these revisions, using `gemini-3-fla
 
 The research should report WorkBench commit/version, embedding model revision, agent model and exact settings, tool text representation, domain fallback semantics, grouping/split, token accounting, API errors and retries, task success and confidence intervals. Any improvement claim needs an appropriate experimental comparator, not only offline coverage or token definition counts.
 "# DomainAware-Adaptive-K" 
+"# DomainAware-Adaptive-K" 
