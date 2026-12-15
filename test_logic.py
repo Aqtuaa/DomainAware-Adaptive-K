@@ -1,5 +1,6 @@
 """Small, dependency-light regression suite. Run `python test_logic.py`."""
 import itertools
+import hashlib
 import json
 import tempfile
 from pathlib import Path
@@ -8,13 +9,15 @@ import numpy as np
 import pandas as pd
 
 from adak import data as D
-from adak.agent import MockAgent, classify_agent_error
+from adak.agent import MockAgent, RunRecord, classify_agent_error, is_quota_or_rate_limit_error
 from adak.encoders import HashingEncoder
 from adak.selector import DomainAwareAdaptiveK, Params
 from adak.tune import choose_final
 from adak.evaluate import analyse, build_failure_analysis, compute_test_metrics, failure_category
 from evaluate_test_set import evaluate_logs
-from run_experiment import assert_run_unchanged, run_tasks, write_manifest, validate_full_coverage
+from run_experiment import (_load_ckpt, apply_frozen_tool_definition_tokens,
+                            assert_run_unchanged, free_tier_gate_error, run_tasks,
+                            write_manifest, validate_full_coverage)
 
 
 def test_selector():
@@ -73,6 +76,9 @@ def test_error_classification():
     assert classify_agent_error('unexpected tool arguments', stopped) == ('unexpected tool arguments', None)
     assert classify_agent_error('empty_llm_response', stopped) == ('empty_llm_response', None)
     assert classify_agent_error('HTTP 429 RateLimitError', stopped)[1]
+    assert classify_agent_error('Error code: 402', stopped) == (None, 'Error code: 402')
+    assert classify_agent_error('Your prepayment credits are depleted', stopped)[1]
+    assert is_quota_or_rate_limit_error('RESOURCE_EXHAUSTED: quota depleted')
     assert classify_agent_error('APIConnectionError: network failure', stopped)[1]
     assert classify_agent_error('', stopped) == (None, None)
     # pandas read_json produces NaN for null error fields: NaN must not be truthy.
@@ -80,7 +86,62 @@ def test_error_classification():
              'write_tool_omitted_in_selected_domain': False}
     assert failure_category(clean) == 'success'
     assert failure_category({**clean, 'success': False}) == 'execution_error_or_read_tool_omission'
-    return 9
+    return 12
+
+
+def test_quota_checkpoint_recovery(selector, tasks, tools):
+    with tempfile.TemporaryDirectory() as tmp:
+        checkpoint = Path(tmp) / 'test_ckpt.jsonl'
+        old_rows = [
+            {'config_id': 'c1', 'task_idx': 10, 'success': True, 'infra_error': None, 'agent_error': None},
+            # Legacy 402 rows were misclassified as an agent error and must retry.
+            {'config_id': 'c1', 'task_idx': 11, 'success': False, 'infra_error': None, 'agent_error': 'Error code: 402'},
+            {'config_id': 'c1', 'task_idx': 12, 'success': False, 'infra_error': 'HTTP 402', 'agent_error': None},
+            {'config_id': 'c1', 'task_idx': 13, 'success': False, 'infra_error': None, 'agent_error': 'iteration limit'},
+        ]
+        checkpoint.write_text(''.join(json.dumps(row) + '\n' for row in old_rows), encoding='utf-8')
+        done = _load_ckpt(str(checkpoint), 'c1')
+        assert set(done) == {10, 13}  # preserve completed outcomes; retry both quota rows
+
+        class QuotaAgent:
+            def run(self, task, tool_ids):
+                return RunRecord(infra_error='Error code: 402', input_tokens=None,
+                                 output_tokens=None, total_tokens=None)
+
+        try:
+            run_tasks(selector, QuotaAgent(), tasks[:1], Params(0.1, 0.1, 2, 8),
+                      {t.id: t for t in tools}, config_id='fresh', ckpt=str(checkpoint))
+            raise AssertionError('quota response should stop immediately')
+        except SystemExit as exc:
+            assert 'quota/rate limit' in str(exc)
+        appended = json.loads(checkpoint.read_text(encoding='utf-8').splitlines()[-1])
+        assert appended['infra_error'] == 'Error code: 402' and appended['task_idx'] == tasks[0].idx
+        assert is_quota_or_rate_limit_error(appended['infra_error'])
+    return 5
+
+
+def test_frozen_definition_token_restore():
+    tools = D.mock_tools()
+    frozen = [{"id": t.id, "def_tokens": t.def_tokens + 7,
+               "text_sha256": hashlib.sha256(t.text.encode()).hexdigest()} for t in tools]
+    restored = apply_frozen_tool_definition_tokens(tools, frozen)
+    assert all(t.def_tokens == r["def_tokens"] for t, r in zip(restored, frozen))
+    bad = [dict(r) for r in frozen]
+    bad[0]["text_sha256"] = "different"
+    try:
+        apply_frozen_tool_definition_tokens(D.mock_tools(), bad)
+        raise AssertionError("changed tool text must not reuse frozen token counts")
+    except RuntimeError as exc:
+        assert "text hash differs" in str(exc)
+    return 2
+
+
+def test_free_tier_gate():
+    assert free_tier_gate_error('gemini-2.5-flash', 'key', '1')
+    assert free_tier_gate_error('gemini-3.5-flash', None, '1')
+    assert free_tier_gate_error('gemini-3.5-flash', 'key', None)
+    assert free_tier_gate_error('gemini-3.5-flash', 'key', '1') is None
+    return 4
 
 
 def test_tuning():
@@ -253,6 +314,8 @@ def test_evaluation_metrics_and_failure_analysis():
 
 if __name__ == '__main__':
     n, selector, tasks, tools = test_selector()
-    n += test_error_classification() + test_tuning() + test_latency_and_manifest(selector, tasks, tools)
+    n += test_error_classification() + test_quota_checkpoint_recovery(selector, tasks, tools)
+    n += test_frozen_definition_token_restore() + test_free_tier_gate()
+    n += test_tuning() + test_latency_and_manifest(selector, tasks, tools)
     n += test_evaluation_metrics_and_failure_analysis()
     print(f'PASS: {n} regression checks (mock only, no real LLM)')

@@ -45,8 +45,10 @@ def classify_agent_error(err: str, stopped_message: str) -> tuple[str | None, st
     if err == stopped_message:
         return err, None
     lower = err.lower()
+    if is_quota_or_rate_limit_error(lower):
+        return None, err
     infra_patterns = (
-        r"\b(?:429|500|502|503|504)\b", r"rate.?limit", r"quota.exceeded",
+        r"\b(?:500|502|503|504)\b",
         r"api.?connection", r"connection.?error", r"connect.?timeout", r"read.?timeout",
         r"timeout.?error", r"service.?unavailable", r"gateway.?timeout",
         r"temporary.?unavailable", r"connection.?reset", r"network.?error",
@@ -54,6 +56,22 @@ def classify_agent_error(err: str, stopped_message: str) -> tuple[str | None, st
     if any(re.search(pattern, lower) for pattern in infra_patterns):
         return None, err
     return err, None
+
+
+def is_quota_or_rate_limit_error(err: str | None) -> bool:
+    """Recognize provider quota failures that must not count as task outcomes.
+
+    Gemini's depleted-prepayment response uses HTTP 402. Some older checkpoints
+    store only the status code under ``agent_error``, so keep this helper
+    provider-agnostic and usable by checkpoint recovery too.
+    """
+    if not err:
+        return False
+    lower = str(err).lower()
+    return any(re.search(pattern, lower) for pattern in (
+        r"\b(?:402|429)\b", r"payment required", r"rate.?limit", r"quota",
+        r"resource_exhausted", r"prepayment.{0,40}(?:deplet|zero|exhaust)",
+    ))
 
 
 _ACTIVE_METER = ContextVar("adak_active_usage_meter", default=None)

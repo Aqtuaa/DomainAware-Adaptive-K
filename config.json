@@ -52,7 +52,7 @@
   },
   "shortlist_size": 5,
   "agent": {
-    "model": "gemini-2.5-flash",
+    "model": "gemini-3.5-flash",
     "temperature": 0,
     "act_without_confirmation": false,
     "structured_outputs": false,

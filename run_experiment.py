@@ -17,17 +17,78 @@ from adak.encoders import make_encoder
 from adak.selector import DomainAwareAdaptiveK, Params
 from adak.split import template_split, apply_split
 from adak import tune as T
-from adak.agent import MockAgent
+from adak.agent import MockAgent, is_quota_or_rate_limit_error
 from adak.tune import task_row
 from adak.evaluate import analyse, build_failure_analysis, compute_test_metrics
 
 
-def load(cfg, mock):
+def apply_frozen_tool_definition_tokens(tools, frozen_tool_records):
+    """Restore manifest-frozen definition token counts after validating tool text.
+
+    This keeps resumed runs' token ratios stable if the local tiktoken cache is
+    unavailable (the provider usage remains measured independently by the API).
+    """
+    records = {str(r["id"]): r for r in frozen_tool_records}
+    current = {t.id: t for t in tools}
+    if set(records) != set(current):
+        raise RuntimeError("Frozen manifest tool IDs do not match the loaded tool catalogue.")
+    import hashlib
+    for tool_id, tool in current.items():
+        expected_hash = records[tool_id].get("text_sha256")
+        actual_hash = hashlib.sha256(tool.text.encode()).hexdigest()
+        if expected_hash != actual_hash:
+            raise RuntimeError(f"Frozen manifest text hash differs for tool {tool_id}; refusing continuation.")
+        tool.def_tokens = int(records[tool_id]["def_tokens"])
+    return tools
+
+
+def free_tier_gate_error(
+    model: str,
+    api_key: str | None,
+    free_tier_confirmed: str | None,
+    paid_billing_confirmed: str | None = None,
+) -> str | None:
+    """Require an explicit billing-mode confirmation before continuation API calls."""
+    if model != "gemini-3.5-flash":
+        return "The free-tier continuation is frozen to gemini-3.5-flash."
+    if not api_key:
+        return "GEMINI_API_KEY is missing."
+    if paid_billing_confirmed == "1":
+        return None
+    if free_tier_confirmed != "1":
+        return ("Confirm the intended billing mode: set ADAK_GEMINI_FREE_TIER_CONFIRMED=1 for a no-billing "
+                "Free Tier project, or ADAK_GEMINI_PAID_BILLING_CONFIRMED=1 for a billing-enabled project.")
+    return None
+
+
+def require_free_tier_for_continuation(cfg, out_dir):
+    """Require an explicit Free Tier attestation before running continuation tasks."""
+    if not os.path.isfile(os.path.join(out_dir, "continuation_metadata.json")):
+        return
+    try:
+        from dotenv import load_dotenv
+        load_dotenv(os.path.join(cfg["workbench_repo"], ".env"))
+        load_dotenv()
+    except Exception:
+        pass
+    problem = free_tier_gate_error(
+        cfg.get("agent", {}).get("model", ""),
+        os.environ.get("GEMINI_API_KEY"),
+        os.environ.get("ADAK_GEMINI_FREE_TIER_CONFIRMED"),
+        os.environ.get("ADAK_GEMINI_PAID_BILLING_CONFIRMED"),
+    )
+    if problem:
+        sys.exit("[NO-COST GUARD] " + problem + " No API request was sent.")
+
+
+def load(cfg, mock, frozen_tool_records=None):
     if mock:
         tools, tasks = D.mock_tools(cfg["tool_text"]["split_name"]), D.mock_tasks(cfg["seed"])
     else:
         tools = D.load_workbench_tools(cfg["workbench_repo"], cfg["tool_text"]["split_name"])
         tasks = D.load_workbench_tasks(cfg["workbench_repo"])
+        if frozen_tool_records is not None:
+            tools = apply_frozen_tool_definition_tokens(tools, frozen_tool_records)
     enc = make_encoder(cfg["encoder"], mock)
     return tools, tasks, enc, DomainAwareAdaptiveK(tools, enc)
 
@@ -47,7 +108,11 @@ def _load_ckpt(path, config_id):
         for line in open(path, encoding="utf-8"):
             if not line.strip(): continue
             r = json.loads(line)
-            if r.get("config_id") == config_id and not r.get("infra_error"):   # infra errors are retried
+            saved_errors = " ".join(str(r.get(k) or "") for k in ("infra_error", "agent_error"))
+            # Retry both newly classified provider errors and legacy checkpoint
+            # rows where Gemini HTTP 402 was incorrectly stored as agent_error.
+            if (r.get("config_id") == config_id and not r.get("infra_error")
+                    and not is_quota_or_rate_limit_error(saved_errors)):
                 done[r["task_idx"]] = r
     return done
 
@@ -81,6 +146,10 @@ def run_tasks(selector, agent, tasks, params: Params, tools_by_id, config_id=Non
         rows.append(row)
         if ckpt:
             with open(ckpt, "a", encoding="utf-8") as f: f.write(json.dumps(row, default=str) + "\n")
+        if is_quota_or_rate_limit_error(row.get("infra_error")):
+            sys.exit(f"\n[STOP] API quota/rate limit terdeteksi ({str(row['infra_error'])[:120]}).\n"
+                     f"Progres tersimpan di {ckpt}. Tidak ada retry otomatis; cek bahwa project tetap Free Tier, "
+                     "lalu jalankan ulang untuk melanjutkan setelah kuota tersedia.")
         consec = consec + 1 if row.get("infra_error") else 0
         if max_infra and consec >= max_infra:
             sys.exit(f"\n[STOP] {consec} task berturut-turut gagal karena error API/kuota (contoh: {str(row['infra_error'])[:90]}).\n"
@@ -211,7 +280,10 @@ def main():
     a = ap.parse_args()
     cfg = json.load(open(a.config)); os.makedirs(a.out, exist_ok=True)
     P = lambda f: os.path.join(a.out, f)
-    tools, tasks, enc, selector = load(cfg, a.mock)
+    frozen_tool_records = None
+    if a.stage != "prepare" and os.path.isfile(P("manifest.json")):
+        frozen_tool_records = json.load(open(P("manifest.json"), encoding="utf-8")).get("tools")
+    tools, tasks, enc, selector = load(cfg, a.mock, frozen_tool_records)
     tools_by_id = {t.id: t for t in tools}
     if not a.mock:
         if len(tools) != 27 or len(selector.cand) != 26 or len(selector.shared) != 1 or len(selector.domains) != 5:
@@ -301,6 +373,7 @@ def main():
         if fz.get("config_hash") != signature or fz.get("mock") != a.mock:
             sys.exit("Frozen configuration is missing a matching config hash. "
                      "Do NOT test with a modified model/encoder/config; make a new run instead.")
+        require_free_tier_for_continuation(cfg, a.out)
         p = Params(**fz["params"])
         write_manifest(cfg, tools, tasks, enc, a.mock, P("manifest_test.json"))
         _, test = apply_split(tasks, json.load(open(P("split.json"))))
